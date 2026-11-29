@@ -56,4 +56,16 @@ interface NoteDao {
     /** 清空全部笔记（覆盖导入时使用） */
     @Query("DELETE FROM notes")
     suspend fun deleteAll()
+
+    /** 置顶 / 取消置顶（不改 updatedAt，保持原有时间序） */
+    @Query("UPDATE notes SET pinned = :pinned WHERE id = :id")
+    suspend fun updatePinned(id: Long, pinned: Boolean)
+
+    /** 星标 / 取消星标（不改 updatedAt） */
+    @Query("UPDATE notes SET starred = :starred WHERE id = :id")
+    suspend fun updateStarred(id: Long, starred: Boolean)
+
+    /** 星标笔记（小部件与「星标」筛选使用） */
+    @Query("SELECT * FROM notes WHERE starred = 1 ORDER BY pinned DESC, updatedAt DESC")
+    suspend fun getStarred(): List<Note>
 }

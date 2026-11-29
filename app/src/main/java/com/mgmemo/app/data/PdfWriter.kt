@@ -33,6 +33,7 @@ object PdfWriter {
 
     private val COLOR_TEXT = Color.rgb(0x24, 0x29, 0x2f)
     private val COLOR_MUTED = Color.rgb(0x57, 0x60, 0x6a)
+    private val COLOR_LINK = Color.rgb(0x09, 0x69, 0xda)
     private val COLOR_BORDER = Color.rgb(0xd0, 0xd7, 0xde)
     private val COLOR_CODE_BG = Color.rgb(0xf2, 0xf4, 0xf7)
     private val COLOR_TABLE_HEAD = Color.rgb(0xf0, 0xf3, 0xf6)
@@ -76,10 +77,17 @@ object PdfWriter {
         val italic: Boolean = false,
         val code: Boolean = false,
         val strike: Boolean = false,
-        val muted: Boolean = false
+        val muted: Boolean = false,
+        /** 超链接片段：蓝色 + 下划线 */
+        val link: Boolean = false
     )
 
-    private class Seg(val text: String, val paint: Paint, val strike: Boolean)
+    private class Seg(
+        val text: String,
+        val paint: Paint,
+        val strike: Boolean,
+        val link: Boolean = false
+    )
 
     private val paintCache = HashMap<Int, Paint>()
 
@@ -96,7 +104,11 @@ object PdfWriter {
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             typeface = Typeface.create(family, styleFlag)
             textSize = style.size
-            color = if (style.muted) COLOR_MUTED else COLOR_TEXT
+            color = when {
+                style.link -> COLOR_LINK
+                style.muted -> COLOR_MUTED
+                else -> COLOR_TEXT
+            }
             isSubpixelText = true
         }
         paintCache[key] = paint
@@ -153,16 +165,27 @@ object PdfWriter {
             when (block) {
                 is DocBlock.Heading -> heading(block.level, block.runs)
 
-                is DocBlock.Paragraph -> paragraph(
-                    block.runs,
-                    SZ_BODY,
-                    bullet = block.bullet,
-                    ordered = block.ordered
-                )
+                is DocBlock.Paragraph -> {
+                    // 任务项：导出时补回符号（预览用的是可点复选框，不进 AST）
+                    val runs = if (block.task != null) {
+                        listOf(DocRun(if (block.task) "☑ " else "☐ ")) + block.runs
+                    } else {
+                        block.runs
+                    }
+                    paragraph(
+                        runs,
+                        SZ_BODY,
+                        bullet = block.bullet,
+                        ordered = block.ordered,
+                        indentLeft = block.indent * 16f
+                    )
+                }
 
                 is DocBlock.Quote -> quote(block.runs)
 
                 is DocBlock.Code -> code(block.lines)
+                // 公式：正常路径已被 DocExportMedia 换成图片，这里只是渲染失败时的回退
+                is DocBlock.Math -> code(block.tex.lines())
 
                 is DocBlock.Table -> table(block)
 
@@ -419,21 +442,22 @@ object PdfWriter {
             italic = run.italic || base.italic,
             code = run.code,
             strike = run.strike,
-            muted = base.muted
+            muted = base.muted,
+            link = run.href != null
         )
 
         private fun toSegments(runs: List<DocRun>, base: Style, width: Float): List<Seg> {
             val segs = mutableListOf<Seg>()
             runs.forEach { run ->
                 if (run.lineBreakBefore) {
-                    segs.add(Seg("\n", paintFor(base), false))
+                    segs.add(Seg("\n", paintFor(base), false, false))
                 }
                 val style = styleOf(run, base)
                 val paint = paintFor(style)
                 val text = run.text
                 if (text.isEmpty()) return@forEach
                 tokenize(text).forEach { tk ->
-                    segs.add(Seg(tk, paint, style.strike))
+                    segs.add(Seg(tk, paint, style.strike, style.link))
                 }
             }
             return segs
@@ -511,40 +535,38 @@ object PdfWriter {
             var merged: Seg? = null
             var mergedW = 0f
             line.forEach { seg ->
-                if (merged != null && merged.paint === seg.paint && merged.strike == seg.strike) {
-                    merged = Seg(merged.text + seg.text, seg.paint, seg.strike)
+                if (merged != null && merged.paint === seg.paint &&
+                    merged.strike == seg.strike && merged.link == seg.link
+                ) {
+                    merged = Seg(merged.text + seg.text, seg.paint, seg.strike, seg.link)
                     mergedW += seg.paint.measureText(seg.text)
                 } else {
                     merged?.let { m ->
-                        canvas.drawText(m.text, x, baseline, m.paint)
-                        if (m.strike) {
-                            val p = Paint().apply {
-                                color = m.paint.color
-                                strokeWidth = 0.9f
-                            }
-                            canvas.drawLine(
-                                x, baseline - m.paint.textSize * 0.3f,
-                                x + mergedW, baseline - m.paint.textSize * 0.3f, p
-                            )
-                        }
+                        drawSeg(m, x, baseline, mergedW)
                         x += mergedW
                     }
                     merged = seg
                     mergedW = seg.paint.measureText(seg.text)
                 }
             }
-            merged?.let { m ->
-                canvas.drawText(m.text, x, baseline, m.paint)
-                if (m.strike) {
-                    val p = Paint().apply {
-                        color = m.paint.color
-                        strokeWidth = 0.9f
-                    }
-                    canvas.drawLine(
-                        x, baseline - m.paint.textSize * 0.3f,
-                        x + mergedW, baseline - m.paint.textSize * 0.3f, p
-                    )
-                }
+            merged?.let { m -> drawSeg(m, x, baseline, mergedW) }
+        }
+
+        /** 画一段文字，并处理删除线（文字上方）与超链接下划线（基线下方） */
+        private fun drawSeg(seg: Seg, x: Float, baseline: Float, width: Float) {
+            canvas.drawText(seg.text, x, baseline, seg.paint)
+            if (!seg.strike && !seg.link) return
+            val p = Paint().apply {
+                color = seg.paint.color
+                strokeWidth = 0.9f
+            }
+            if (seg.strike) {
+                val sy = baseline - seg.paint.textSize * 0.3f
+                canvas.drawLine(x, sy, x + width, sy, p)
+            }
+            if (seg.link) {
+                val uy = baseline + seg.paint.textSize * 0.14f
+                canvas.drawLine(x, uy, x + width, uy, p)
             }
         }
     }

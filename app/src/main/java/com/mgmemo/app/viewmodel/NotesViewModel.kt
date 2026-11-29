@@ -17,11 +17,15 @@ import com.mgmemo.app.data.BackupManager
 import com.mgmemo.app.data.ChatMessage
 import com.mgmemo.app.data.ChatRequest
 import com.mgmemo.app.data.DocParser
+import com.mgmemo.app.data.DocExportMedia
 import com.mgmemo.app.data.ExportUtils
 import com.mgmemo.app.data.Note
 import com.mgmemo.app.data.NoteHistory
+import com.mgmemo.app.data.OffscreenRenderer
 import com.mgmemo.app.data.PdfWriter
 import com.mgmemo.app.data.SettingsRepository
+import com.mgmemo.app.data.UpdateChecker
+import com.mgmemo.app.data.UpdateInfo
 import com.mgmemo.app.data.WordWriter
 import com.mgmemo.app.widget.NotesWidget
 import kotlinx.coroutines.Dispatchers
@@ -159,21 +163,30 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
     val allNotes: StateFlow<List<Note>> = _notes.asStateFlow()
     val searchQuery = MutableStateFlow("")
     val selectedTag = MutableStateFlow<String?>(null)
+    /** 仅看星标笔记（顶部 Chip 切换） */
+    val onlyStarred = MutableStateFlow(false)
 
     // ---------- 设置（需在 allTags 之前声明：属性按声明顺序初始化） ----------
     private val _settings = MutableStateFlow(AppSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
 
     val filteredNotes: StateFlow<List<Note>> =
-        combine(_notes, searchQuery, selectedTag) { notes, query, tag ->
+        combine(_notes, searchQuery, selectedTag, onlyStarred) { notes, query, tag, starOnly ->
             notes.filter { note ->
                 val matchQuery = query.isBlank() ||
                     note.title.contains(query, ignoreCase = true) ||
                     note.content.contains(query, ignoreCase = true)
                 val matchTag = tag == null ||
                     note.tags.split(",").any { it.trim() == tag }
-                matchQuery && matchTag
+                val matchStar = !starOnly || note.starred
+                matchQuery && matchTag && matchStar
             }
+                // 置顶永远在最前，其次按更新时间。
+                // 置顶不改 updatedAt，取消置顶后笔记会精确回到原来的时间位置。
+                .sortedWith(
+                    compareByDescending<Note> { it.pinned }
+                        .thenByDescending { it.updatedAt }
+                )
         }.stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.WhileSubscribed(5000), emptyList())
 
     val allTags: StateFlow<List<String>> =
@@ -198,6 +211,15 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
             }
             map
         }.stateIn(viewModelScope, kotlinx.coroutines.flow.SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    /** 星标笔记数量（列表「星标」Chip 用） */
+    val starredCount: StateFlow<Int> =
+        _notes.map { list -> list.count { it.starred } }
+            .stateIn(
+                viewModelScope,
+                kotlinx.coroutines.flow.SharingStarted.WhileSubscribed(5000),
+                0
+            )
 
     // ---------- 编辑 ----------
     private val _currentNoteId = MutableStateFlow<Long?>(null)
@@ -398,6 +420,32 @@ class NotesViewModel(application: Application) : AndroidViewModel(application) {
             NotesWidget.updateWidget(getApplication())
         }
     }
+
+    /** 置顶 / 取消置顶：不动 updatedAt，取消后回到原位 */
+    fun togglePinned(noteId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val note = noteDao.getById(noteId) ?: return@launch
+            noteDao.updatePinned(noteId, !note.pinned)
+            _toastMessage.value = if (note.pinned) "已取消置顶" else "已置顶"
+        }
+    }
+
+    /** 星标 / 取消星标 */
+    fun toggleStarred(noteId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val note = noteDao.getById(noteId) ?: return@launch
+            noteDao.updateStarred(noteId, !note.starred)
+            _toastMessage.value = if (note.starred) "已取消星标" else "已加星标 ⭐"
+        }
+    }
+
+    /** 分享用：单篇笔记的纯文本（Markdown 原文 + 标题） */
+    suspend fun noteShareText(noteId: Long): Pair<String, String>? =
+        withContext(Dispatchers.IO) {
+            val note = noteDao.getById(noteId) ?: return@withContext null
+            val title = note.title.ifBlank { "无标题" }
+            title to note.content
+        }
 
     // ================= 编辑操作 =================
 
@@ -1108,8 +1156,13 @@ $listing"""
         val fileName = "${safeFileName(note.title)}.pdf"
         try {
             val blocks = DocParser.parse(note.content)
+            // 公式 / Mermaid：先用离屏 WebView 拍成 PNG，再走图片管线（失败自动回退源码）
+            val theme = _settings.value.themeMode
+            val exportBlocks = DocExportMedia.inflate(blocks) { block ->
+                OffscreenRenderer.renderToDataUrl(context, block, theme)
+            }
             val saved = ExportUtils.saveToDownloads(context, fileName, "application/pdf") { out ->
-                PdfWriter.write(blocks, out)
+                PdfWriter.write(exportBlocks, out)
             }
             saved.uri?.let { ExportOutcome(it, fileName, saved.inDownloads) }
         } catch (e: Exception) {
@@ -1125,8 +1178,12 @@ $listing"""
         val fileName = "${safeFileName(note.title)}.docx"
         try {
             val blocks = DocParser.parse(note.content)
+            val theme = _settings.value.themeMode
+            val exportBlocks = DocExportMedia.inflate(blocks) { block ->
+                OffscreenRenderer.renderToDataUrl(context, block, theme)
+            }
             val saved = ExportUtils.saveToDownloads(context, fileName, docxMime) { out ->
-                WordWriter.build(out, blocks)
+                WordWriter.build(out, exportBlocks)
             }
             saved.uri?.let { ExportOutcome(it, fileName, saved.inDownloads) }
         } catch (e: Exception) {
@@ -1241,7 +1298,9 @@ $listing"""
                                 tags = bn.tags,
                                 summary = bn.summary,
                                 createdAt = if (bn.createdAt > 0) bn.createdAt else now,
-                                updatedAt = if (bn.updatedAt > 0) bn.updatedAt else now
+                                updatedAt = if (bn.updatedAt > 0) bn.updatedAt else now,
+                                pinned = bn.pinned,
+                                starred = bn.starred
                             )
                         )
                         if (bn.history.isNotEmpty()) {
@@ -1292,6 +1351,163 @@ $listing"""
 
     private fun safeFileName(title: String): String =
         title.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "untitled" }
+
+    // ================= GitHub 更新 =================
+
+    /** 本地版本号（来自 BuildConfig，随 build.gradle 自动走） */
+    val localVersionName: String
+        get() = try {
+            com.mgmemo.app.BuildConfig.VERSION_NAME
+        } catch (e: Throwable) {
+            "2.3"
+        }
+
+    private val _isCheckingUpdate = MutableStateFlow(false)
+    val isCheckingUpdate: StateFlow<Boolean> = _isCheckingUpdate.asStateFlow()
+
+    /** 发现的新版本（null = 已是最新或还没检查） */
+    private val _updateInfo = MutableStateFlow<UpdateInfo?>(null)
+    val updateInfo: StateFlow<UpdateInfo?> = _updateInfo.asStateFlow()
+
+    /** 更新相关的提示（对话框内容） */
+    private val _updateMessage = MutableStateFlow<String?>(null)
+    val updateMessage: StateFlow<String?> = _updateMessage.asStateFlow()
+
+    private val _isDownloadingUpdate = MutableStateFlow(false)
+    val isDownloadingUpdate: StateFlow<Boolean> = _isDownloadingUpdate.asStateFlow()
+
+    /** 下载进度 0f..1f（总大小未知时为 0f） */
+    private val _updateProgress = MutableStateFlow(0f)
+    val updateProgress: StateFlow<Float> = _updateProgress.asStateFlow()
+
+    /** 已下载完成的 APK（可直接安装） */
+    private val _downloadedApk = MutableStateFlow<File?>(null)
+    val downloadedApk: StateFlow<File?> = _downloadedApk.asStateFlow()
+
+    /**
+     * 检查更新。
+     * @param silent true = 自动检查（没网/已最新都不弹窗，只有发现新版本才提示）
+     */
+    fun checkForUpdate(silent: Boolean = false) {
+        if (_isCheckingUpdate.value) return
+        viewModelScope.launch {
+            _isCheckingUpdate.value = true
+            try {
+                val result = withContext(Dispatchers.IO) { UpdateChecker.fetchLatest() }
+                result
+                    .onSuccess { info ->
+                        if (UpdateChecker.isNewer(info.versionName, localVersionName)) {
+                            _updateInfo.value = info
+                            _downloadedApk.value = null
+                            _updateProgress.value = 0f
+                        } else {
+                            _updateInfo.value = null
+                            if (!silent) {
+                                _updateMessage.value =
+                                    "已是最新版本 v$localVersionName 🎉\n（GitHub 最新为 ${info.tagName}）"
+                            }
+                        }
+                    }
+                    .onFailure { e ->
+                        _updateInfo.value = null
+                        if (!silent) {
+                            _updateMessage.value =
+                                "检查更新失败：${e.message ?: "网络不可用"}\n" +
+                                    "如果你在国内网络环境下，可稍后重试（会走镜像通道）。"
+                        }
+                    }
+            } finally {
+                _isCheckingUpdate.value = false
+            }
+        }
+    }
+
+    /** 下载新版本 APK 到缓存目录 */
+    fun downloadUpdate() {
+        val info = _updateInfo.value ?: return
+        if (_isDownloadingUpdate.value) return
+        viewModelScope.launch {
+            _isDownloadingUpdate.value = true
+            _updateProgress.value = 0f
+            try {
+                val context = getApplication<Application>()
+                val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+                val dest = File(dir, info.apkName.ifBlank { "MGMemo-${info.versionName}.apk" })
+                if (dest.exists()) dest.delete()
+                val result = withContext(Dispatchers.IO) {
+                    UpdateChecker.downloadApk(info, dest) { done, total ->
+                        _updateProgress.value =
+                            if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
+                    }
+                }
+                result
+                    .onSuccess {
+                        _downloadedApk.value = it
+                        _updateMessage.value = "下载完成（${it.length() / 1024 / 1024} MB），点「立即安装」继续"
+                        // 进度条收尾
+                        _updateProgress.value = 1f
+                    }
+                    .onFailure { e ->
+                        _updateMessage.value = "下载失败：${e.message ?: "网络异常"}"
+                        _updateProgress.value = 0f
+                    }
+            } catch (e: Exception) {
+                Log.e("MGMemo", "下载更新失败", e)
+                _updateMessage.value = "下载失败：${e.message}"
+            } finally {
+                _isDownloadingUpdate.value = false
+            }
+        }
+    }
+
+    /** 唤起系统安装器安装已下载的 APK */
+    fun installDownloadedUpdate() {
+        val apk = _downloadedApk.value ?: return
+        val context = getApplication<Application>()
+        try {
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                apk
+            )
+            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        } catch (e: Exception) {
+            Log.e("MGMemo", "唤起安装器失败", e)
+            _updateMessage.value =
+                "无法唤起安装器：${e.message}\n可以在文件管理器里打开：\n${apk.absolutePath}"
+        }
+    }
+
+    /** 直接打开 GitHub Release 页面（下载失败时的退路） */
+    fun openReleasePage() {
+        val url = _updateInfo.value?.htmlUrl
+            ?: "https://github.com/${UpdateChecker.REPO}/releases/latest"
+        val context = getApplication<Application>()
+        try {
+            context.startActivity(
+                android.content.Intent(android.content.Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        } catch (e: Exception) {
+            Log.e("MGMemo", "打开 Release 页面失败", e)
+        }
+    }
+
+    fun clearUpdateMessage() {
+        _updateMessage.value = null
+    }
+
+    fun dismissUpdateCard() {
+        _updateInfo.value = null
+        _downloadedApk.value = null
+        _updateProgress.value = 0f
+    }
 
     // ================= 设置 =================
 

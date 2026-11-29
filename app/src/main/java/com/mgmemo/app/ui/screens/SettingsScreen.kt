@@ -22,6 +22,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -67,7 +68,16 @@ fun SettingsScreen(
     val backupMessage by viewModel.backupMessage.collectAsState()
     val lastBackupUri by viewModel.lastBackupUri.collectAsState()
     val pendingImport by viewModel.pendingImport.collectAsState()
+    val isCheckingUpdate by viewModel.isCheckingUpdate.collectAsState()
+    val updateInfo by viewModel.updateInfo.collectAsState()
+    val updateMessage by viewModel.updateMessage.collectAsState()
+    val isDownloadingUpdate by viewModel.isDownloadingUpdate.collectAsState()
+    val updateProgress by viewModel.updateProgress.collectAsState()
+    val downloadedApk by viewModel.downloadedApk.collectAsState()
     val context = LocalContext.current
+
+    // 进设置页时静默检查一次更新：没网 / 已最新都不打扰，只有发现新版本才显示卡片
+    LaunchedEffect(Unit) { viewModel.checkForUpdate(silent = true) }
 
     // 系统文件选择器（读取 .json 备份）
     val importLauncher = rememberLauncherForActivityResult(
@@ -334,10 +344,129 @@ fun SettingsScreen(
                 }
             }
 
+            item { HorizontalDivider() }
+
+            // ---------- 软件更新 ----------
+            item {
+                Text(
+                    text = "软件更新",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            item {
+                Text(
+                    text = "当前版本 v${viewModel.localVersionName} · 更新源：GitHub Release",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { viewModel.checkForUpdate(silent = false) },
+                        enabled = !isCheckingUpdate && !isDownloadingUpdate
+                    ) {
+                        if (isCheckingUpdate) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("检查中…")
+                        } else {
+                            Text("检查更新")
+                        }
+                    }
+                    TextButton(onClick = { viewModel.openReleasePage() }) {
+                        Text("打开发布页")
+                    }
+                }
+            }
+            updateInfo?.let { info ->
+                item {
+                    androidx.compose.material3.Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Text(
+                                text = "发现新版本 v${info.versionName}",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            if (info.title.isNotBlank()) {
+                                Text(
+                                    text = info.title,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (info.notes.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = info.notes,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 8,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                )
+                            }
+                            if (info.sizeBytes > 0) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = "安装包大小：${info.sizeBytes / 1024 / 1024} MB",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(12.dp))
+                            if (isDownloadingUpdate) {
+                                LinearProgressIndicator(
+                                    progress = { updateProgress },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = if (updateProgress > 0f) {
+                                        "下载中 ${(updateProgress * 100).toInt()}%"
+                                    } else {
+                                        "下载中…"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else if (downloadedApk != null) {
+                                Button(
+                                    onClick = { viewModel.installDownloadedUpdate() },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("立即安装 v${info.versionName}")
+                                }
+                            } else {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = { viewModel.downloadUpdate() },
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("下载更新")
+                                    }
+                                    OutlinedButton(
+                                        onClick = { viewModel.dismissUpdateCard() }
+                                    ) {
+                                        Text("以后再说")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             item {
                 Spacer(modifier = Modifier.height(16.dp))
                 Text(
-                    text = "MGMemo v1.8 · 极简 Markdown 备忘录",
+                    text = "MGMemo v${viewModel.localVersionName} · 极简 Markdown 备忘录",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.fillMaxWidth(),
@@ -382,6 +511,26 @@ fun SettingsScreen(
                 TextButton(onClick = { viewModel.clearBackupMessage() }) {
                     Text("知道了")
                 }
+            }
+        )
+    }
+
+    // ---------- 更新相关提示 ----------
+    updateMessage?.let { msg ->
+        AlertDialog(
+            onDismissRequest = { viewModel.clearUpdateMessage() },
+            title = { Text("软件更新") },
+            text = { Text(msg) },
+            confirmButton = {
+                TextButton(onClick = { viewModel.clearUpdateMessage() }) { Text("知道了") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.clearUpdateMessage()
+                        viewModel.openReleasePage()
+                    }
+                ) { Text("打开发布页") }
             }
         )
     }

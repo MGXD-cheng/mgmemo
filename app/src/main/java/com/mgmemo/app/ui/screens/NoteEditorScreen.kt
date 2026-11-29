@@ -551,7 +551,11 @@ fun NoteEditorScreen(
                     MarkdownWebView(
                         html = previewHtml,
                         themeMode = settings.themeMode,
-                        modifier = Modifier.fillMaxSize()
+                        modifier = Modifier.fillMaxSize(),
+                        onTaskToggle = { idx ->
+                            com.mgmemo.app.data.TaskList.toggleNth(content, idx)
+                                ?.let { viewModel.onEditorContentChange(it) }
+                        },
                     )
                 }
             }
@@ -628,6 +632,10 @@ fun NoteEditorScreen(
                     html = previewHtml,
                     themeMode = settings.themeMode,
                     modifier = Modifier.fillMaxSize(),
+                        onTaskToggle = { idx ->
+                            com.mgmemo.app.data.TaskList.toggleNth(content, idx)
+                                ?.let { viewModel.onEditorContentChange(it) }
+                        },
                     onScrollRatioChanged = { ratio ->
                         if (!syncing) {
                             syncing = true

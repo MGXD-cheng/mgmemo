@@ -83,4 +83,33 @@ class BackupTest {
         assertTrue(name.startsWith("MGMemo备份_"))
         assertTrue(name.endsWith(".json"))
     }
+
+    @Test
+    fun `置顶与星标状态可往返保存`() {
+        val file = BackupManager.build(
+            notes = listOf(
+                Note(title = "置顶笔记", content = "x", pinned = true, starred = true),
+                Note(title = "普通笔记", content = "y")
+            ),
+            historyOf = { emptyList() },
+            settings = AppSettings()
+        )
+        val parsed = BackupManager.parse(BackupManager.toJson(file)).getOrThrow()
+        assertTrue("置顶应被保存", parsed.notes[0].pinned)
+        assertTrue("星标应被保存", parsed.notes[0].starred)
+        assertFalse("默认不置顶", parsed.notes[1].pinned)
+        assertFalse("默认不星标", parsed.notes[1].starred)
+    }
+
+    @Test
+    fun `旧版备份缺置顶字段时按默认值兜底`() {
+        val old = """
+            {"app":"MGMemo","schema":1,"noteCount":1,
+             "notes":[{"title":"老笔记","content":"c","tags":"","summary":"","createdAt":1,"updatedAt":2}]}
+        """.trimIndent()
+        val parsed = BackupManager.parse(old).getOrThrow()
+        assertEquals(1, parsed.notes.size)
+        assertFalse(parsed.notes[0].pinned)
+        assertFalse(parsed.notes[0].starred)
+    }
 }

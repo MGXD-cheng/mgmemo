@@ -120,6 +120,7 @@ object WordWriter {
 
             is DocBlock.Paragraph -> {
                 val prefix = when {
+                    block.task != null -> if (block.task) "☑ " else "☐ "
                     block.bullet -> "• "
                     block.ordered != null -> "${block.ordered}. "
                     else -> ""
@@ -153,6 +154,11 @@ object WordWriter {
                     )
                 }
             }
+
+            // 公式：正常路径已被 DocExportMedia 换成图片，这里只是渲染失败时的回退
+            is DocBlock.Math -> sb.append(
+                para(listOf(DocRun(block.tex)), SZ_CODE, centered = true, shaded = true)
+            )
 
             is DocBlock.Table -> {
                 sb.append(table(block))
@@ -210,17 +216,32 @@ object WordWriter {
             runs.forEach { r ->
                 if (r.lineBreakBefore) sb.append("<w:r><w:br/></w:r>")
                 sb.append("<w:r><w:rPr>")
-                sb.append(rPr(size, r.bold, r.italic, r.strike, r.code))
+                sb.append(rPr(size, r.bold, r.italic, r.strike, r.code, r.href != null))
                 sb.append("</w:rPr><w:t xml:space=\"preserve\">")
                 sb.append(escape(r.text))
                 sb.append("</w:t></w:r>")
+                // 链接：地址以小号蓝字跟在文字后（不引 rels，避免破坏正文关系表）
+                r.href?.let { url ->
+                    sb.append("<w:r><w:rPr>")
+                    sb.append(rPr(size - 2, false, false, false, false, true))
+                    sb.append("</w:rPr><w:t xml:space=\"preserve\">")
+                    sb.append(escape(" ($url)"))
+                    sb.append("</w:t></w:r>")
+                }
             }
         }
         sb.append("</w:p>")
         return sb.toString()
     }
 
-    private fun rPr(size: Int, bold: Boolean, italic: Boolean, strike: Boolean, code: Boolean): String {
+    private fun rPr(
+        size: Int,
+        bold: Boolean,
+        italic: Boolean,
+        strike: Boolean,
+        code: Boolean,
+        link: Boolean = false
+    ): String {
         val sb = StringBuilder()
         if (code) {
             sb.append("""<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/>""")
@@ -228,7 +249,9 @@ object WordWriter {
         if (bold) sb.append("<w:b/><w:bCs/>")
         if (italic) sb.append("<w:i/><w:iCs/>")
         if (strike) sb.append("<w:strike/>")
+        if (link) sb.append("<w:color w:val=\"0563C1\"/>")
         sb.append("""<w:sz w:val="$size"/><w:szCs w:val="$size"/>""")
+        if (link) sb.append("<w:u w:val=\"single\"/>")
         return sb.toString()
     }
 

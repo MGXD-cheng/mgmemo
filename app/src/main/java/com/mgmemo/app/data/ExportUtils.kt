@@ -37,11 +37,14 @@ object ExportUtils {
 
                 is DocBlock.Paragraph -> {
                     val prefix = when {
+                        block.task != null -> if (block.task) "☑ " else "☐ "
                         block.bullet -> "• "
                         block.ordered != null -> "${block.ordered}. "
                         else -> ""
                     }
-                    sb.append(prefix).append(DocParser.runsToPlainText(block.runs))
+                    sb.append("  ".repeat(block.indent))
+                        .append(prefix)
+                        .append(DocParser.runsToPlainText(block.runs))
                 }
 
                 is DocBlock.Quote -> {
@@ -57,6 +60,8 @@ object ExportUtils {
                         sb.append(row.joinToString("  ")).append("\n")
                     }
                 }
+
+                is DocBlock.Math -> sb.append(block.tex)
 
                 is DocBlock.Image -> {
                     if (block.alt.isNotBlank()) sb.append("[图片] ").append(block.alt)

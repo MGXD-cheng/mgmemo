@@ -19,7 +19,9 @@ object HtmlRenderer {
         }
         if (blocks.isEmpty()) return ""
         val sb = StringBuilder()
-        blocks.forEach { sb.append(blockToHtml(it)) }
+        var taskIndex = 0
+        // 预览里的任务项序号：与源码中“第 N 个任务行”一一对应，点击时回传给 Kotlin
+        blocks.forEach { sb.append(blockToHtml(it) { taskIndex++ }) }
         return sb.toString()
     }
 
@@ -44,20 +46,25 @@ object HtmlRenderer {
 
     // ==================== 块渲染 ====================
 
-    private fun blockToHtml(b: DocBlock): String = when (b) {
+    private fun blockToHtml(b: DocBlock, nextTask: () -> Int = { 0 }): String = when (b) {
         is DocBlock.Heading ->
             "<h${b.level}>${runsToHtml(b.runs)}</h${b.level}>"
 
         is DocBlock.Paragraph -> {
-            val prefix = when {
-                b.bullet -> "• "
-                b.ordered != null -> "${b.ordered}. "
-                else -> ""
-            }
-            if (prefix.isEmpty()) {
-                "<p>${runsToHtml(b.runs)}</p>"
-            } else {
-                "<p class=\"li\">$prefix${runsToHtml(b.runs)}</p>"
+            val body = runsToHtml(b.runs)
+            val indentStyle = if (b.indent > 0) " style=\"margin-left:${b.indent * 1.5}em\"" else ""
+            when {
+                // 任务项：渲染成可点的复选框，序号与源码里的任务行顺序一致
+                b.task != null -> {
+                    val i = nextTask()
+                    val box = if (b.task) "☑" else "☐"
+                    "<p class=\"li task\"$indentStyle>" +
+                        "<span class=\"task-box\" data-task=\"$i\">$box</span>$body</p>"
+                }
+
+                b.bullet -> "<p class=\"li\"$indentStyle>• $body</p>"
+                b.ordered != null -> "<p class=\"li\"$indentStyle>${b.ordered}. $body</p>"
+                else -> "<p$indentStyle>$body</p>"
             }
         }
 
@@ -73,6 +80,12 @@ object HtmlRenderer {
                 val cls = if (b.lang.isBlank()) "" else " class=\"language-${escapeAttr(b.lang)}\""
                 "<pre><code$cls>$text</code></pre>"
             }
+        }
+
+        is DocBlock.Math -> {
+            // 注意：Kotlin 字符串里的 $ 需要绕开模板语法，这里显式拼两个美元符
+            val d = "$" + "$"
+            "<div class=\"math-block\">" + d + escapeHtml(b.tex) + d + "</div>"
         }
 
         is DocBlock.Table -> {
@@ -116,6 +129,10 @@ object HtmlRenderer {
             if (r.strike) s = "<del>$s</del>"
             if (r.italic) s = "<em>$s</em>"
             if (r.bold) s = "<strong>$s</strong>"
+            // 链接包在最外层，保证粗体/斜体/代码都在 <a> 内部
+            r.href?.let { url ->
+                s = "<a href=\"${escapeAttr(url)}\" rel=\"noopener noreferrer\">$s</a>"
+            }
             sb.append(s)
         }
         return sb.toString()
@@ -181,6 +198,11 @@ hr{border:none;border-top:1px solid var(--border);margin:1.2em 0;}
 ul,ol{padding-left:1.6em;}
 li{color:var(--fg);}
 input[type=checkbox]{margin-right:6px;accent-color:var(--link);}
+/* 任务列表：预览里可点，编辑态交给 contenteditable，不抢事件 */
+.task-box{display:inline-block;min-width:1.05em;margin-right:.4em;cursor:pointer;
+  user-select:none;-webkit-user-select:none;color:var(--link);font-weight:700;}
+.task-box:active{opacity:.45;}
+p.task{margin:.3em 0;}
 .mermaid{background:var(--mermaid-bg);text-align:center;margin:.9em 0;white-space:pre-wrap;
   font-family:Consolas,monospace;font-size:.88em;color:var(--quote);}
 .katex{color:inherit;}
@@ -194,6 +216,7 @@ input[type=checkbox]{margin-right:6px;accent-color:var(--link);}
   // 全部为本地 assets 资源，不依赖任何 CDN
   var URL_HLJS='highlight.min.js';
   var URL_KATEX='katex.min.js';
+  var URL_KATEX_CSS='katex.min.css';
   var URL_KATEX_EXT='auto-render.min.js';
   var URL_MERMAID='mermaid.min.js';
   var loaded={};
@@ -244,8 +267,10 @@ input[type=checkbox]{margin-right:6px;accent-color:var(--link);}
     clearTimeout(enhanceTimer);
     enhanceTimer=setTimeout(enhance,450);
   }
+  function safe(fn){ try{ fn(); }catch(e){} }
   function enhance(){
-    tryHljs(); tryMath(); tryMermaid();
+    // 三个增强互相独立：任一失败不能影响其它两个
+    safe(tryHljs); safe(tryMath); safe(tryMermaid);
   }
   function applyHljs(){
     if(!window.hljs){ return; }
@@ -292,7 +317,7 @@ input[type=checkbox]{margin-right:6px;accent-color:var(--link);}
     try{
       var nodes=document.querySelectorAll('.mermaid');
       if(!nodes.length){ return; }
-      mermaid.initialize({startOnLoad:false,theme:'default',securityLevel:'loose'});
+      mermaid.initialize({startOnLoad:false,theme:'default',securityLevel:'strict'});
       mermaid.run({nodes:nodes});
     }catch(e){}
   }
@@ -301,6 +326,37 @@ input[type=checkbox]{margin-right:6px;accent-color:var(--link);}
     if(!document.querySelector('.mermaid')){ return; }
     loadScript('mermaid',URL_MERMAID,applyMermaid);
   }
+
+  // ---------- 任务复选框：点击后回传 Kotlin 改写 Markdown ----------
+  document.addEventListener('click', function(e){
+    try{
+      if(wysiwygActive){ return; }
+      var el=e.target;
+      while(el && el!==document.body && !(el.classList && el.classList.contains('task-box'))){ el=el.parentNode; }
+      if(!el || !el.classList || !el.classList.contains('task-box')){ return; }
+      e.preventDefault();
+      var idx=parseInt(el.getAttribute('data-task'),10);
+      if(!isNaN(idx)){ AndroidBridge.toggleTask(idx); }
+    }catch(err){}
+  }, false);
+
+  // ---------- 离屏渲染用（导出 PDF / Word 时把公式/图表拍成图）----------
+  window.renderMediaNow=function(){ safe(tryMath); safe(tryMermaid); };
+  // kind: 'math' / 'mermaid'，渲染完成返回 1
+  window.mediaReady=function(kind){
+    try{
+      if(kind==='math'){ return document.querySelector('#content .katex')?1:0; }
+      return document.querySelector('#content .mermaid svg')?1:0;
+    }catch(e){ return 0; }
+  };
+  // 正文实际高度（像素），用于给离屏 WebView 定尺寸
+  window.contentHeight=function(){
+    try{
+      var el=document.getElementById('content');
+      var h=Math.ceil(el.getBoundingClientRect().height);
+      return h>0?h:0;
+    }catch(e){ return 0; }
+  };
 
   // ---------- 所见即所得 ----------
   var wysiwygActive=false, editTimer=null;

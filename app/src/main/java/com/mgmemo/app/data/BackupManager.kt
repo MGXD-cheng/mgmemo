@@ -11,7 +11,7 @@ import java.util.Locale
  */
 data class BackupFile(
     val app: String = "MGMemo",
-    val schema: Int = 1,
+    val schema: Int = 2,
     val exportedAt: Long = System.currentTimeMillis(),
     val noteCount: Int = 0,
     val notes: List<BackupNote> = emptyList(),
@@ -25,6 +25,9 @@ data class BackupNote(
     val summary: String = "",
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
+    /** 置顶 / 星标：schema 2 起加入；旧备份缺这两个字段时按 false 处理 */
+    val pinned: Boolean = false,
+    val starred: Boolean = false,
     val history: List<BackupHistory> = emptyList()
 )
 
@@ -88,6 +91,8 @@ object BackupManager {
                 summary = n.summary,
                 createdAt = n.createdAt,
                 updatedAt = n.updatedAt,
+                pinned = n.pinned,
+                starred = n.starred,
                 history = historyOf(n.id).map { BackupHistory(it.content, it.timestamp) }
             )
         }

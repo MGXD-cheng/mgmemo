@@ -29,12 +29,14 @@ object MarkdownWriter {
                 }
 
                 is DocBlock.Paragraph -> {
+                    val pad = " ".repeat(b.indent * 2)
                     val prefix = when {
+                        b.task != null -> if (b.task) "- [x] " else "- [ ] "
                         b.bullet -> "- "
                         b.ordered != null -> "${b.ordered}. "
                         else -> ""
                     }
-                    sb.append(prefix).append(runs(b.runs))
+                    sb.append(pad).append(prefix).append(runs(b.runs))
                 }
 
                 is DocBlock.Quote -> sb.append("> ").append(runs(b.runs))
@@ -43,6 +45,12 @@ object MarkdownWriter {
                     sb.append("```").append(b.lang).append('\n')
                     sb.append(b.lines.joinToString("\n"))
                     sb.append("\n```")
+                }
+
+                is DocBlock.Math -> {
+                    // 回写时还原成 $$...$$，避免用户编辑一次公式就丢了
+                    val d = "$" + "$"
+                    sb.append(d).append(b.tex).append(d)
                 }
 
                 is DocBlock.Table -> {
@@ -78,6 +86,8 @@ object MarkdownWriter {
             if (r.strike) s = "~~$s~~"
             if (r.italic) s = "*$s*"
             if (r.bold) s = "**$s**"
+            // 链接放最后包一层，与 HtmlRenderer 的输出顺序对称
+            r.href?.let { url -> s = "[$s]($url)" }
             sb.append(s)
         }
         return sb.toString()

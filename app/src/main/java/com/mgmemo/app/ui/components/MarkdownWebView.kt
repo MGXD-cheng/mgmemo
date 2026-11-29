@@ -2,9 +2,12 @@ package com.mgmemo.app.ui.components
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -36,16 +39,22 @@ class ObservableWebView(context: Context) : WebView(context) {
     /** WYSIWYG 回传 HTML 后，已转换为 Markdown 再回调 */
     var onMarkdownChanged: ((String) -> Unit)? = null
 
+    /** 预览里点了第 index 个任务复选框 */
+    var onTaskToggle: ((Int) -> Unit)? = null
+
     init {
         addJavascriptInterface(
-            Bridge { html ->
-                try {
-                    val md = MarkdownWriter.fromHtml(html)
-                    if (md.isNotBlank()) onMarkdownChanged?.invoke(md)
-                } catch (e: Exception) {
-                    // 单次转换失败不影响继续编辑
-                }
-            },
+            Bridge(
+                onHtml = { html ->
+                    try {
+                        val md = MarkdownWriter.fromHtml(html)
+                        if (md.isNotBlank()) onMarkdownChanged?.invoke(md)
+                    } catch (e: Exception) {
+                        // 单次转换失败不影响继续编辑
+                    }
+                },
+                onTask = { index -> onTaskToggle?.invoke(index) }
+            ),
             "AndroidBridge"
         )
     }
@@ -57,10 +66,19 @@ class ObservableWebView(context: Context) : WebView(context) {
         onScrollRatioChanged?.invoke(ratio)
     }
 
-    private class Bridge(private val onHtml: (String) -> Unit) {
+    private class Bridge(
+        private val onHtml: (String) -> Unit,
+        private val onTask: (Int) -> Unit
+    ) {
         @JavascriptInterface
         fun onHtmlChanged(html: String) {
             onHtml(html)
+        }
+
+        /** 预览里点任务复选框 → 回 Kotlin 改 Markdown */
+        @JavascriptInterface
+        fun toggleTask(index: Int) {
+            onTask(index)
         }
     }
 }
@@ -74,6 +92,8 @@ fun MarkdownWebView(
     modifier: Modifier = Modifier,
     editable: Boolean = false,
     onContentChanged: ((String) -> Unit)? = null,
+    /** 预览里点了任务复选框（0 起序号，与源码里的任务行顺序一致） */
+    onTaskToggle: ((Int) -> Unit)? = null,
     onScrollRatioChanged: ((Float) -> Unit)? = null,
     scrollRatio: Float? = null
 ) {
@@ -103,9 +123,29 @@ fun MarkdownWebView(
                             view?.evaluateJavascript("enableWysiwyg()", null)
                         }
                     }
+
+                    /**
+                     * 预览里的链接一律交给系统浏览器打开。
+                     * 不拦截的话 WebView 会在预览窗口里把笔记页面整个导航走 —— 用户会以为笔记丢了。
+                     */
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?
+                    ): Boolean {
+                        val url = request?.url?.toString().orEmpty()
+                        openExternally(view?.context, url)
+                        return true
+                    }
+
+                    @Deprecated("兼容 API 24-25 的旧签名")
+                    override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                        openExternally(view?.context, url.orEmpty())
+                        return true
+                    }
                 }
                 this.onScrollRatioChanged = { ratio -> onScrollRatioChanged?.invoke(ratio) }
                 this.onMarkdownChanged = { md -> onContentChanged?.invoke(md) }
+                this.onTaskToggle = { index -> onTaskToggle?.invoke(index) }
                 // baseURL 指向本地 assets，页面里的 css/js/fonts 全部从 APK 内读取（零网络）
                 loadDataWithBaseURL(
                     "file:///android_asset/web/",
@@ -157,3 +197,24 @@ fun MarkdownWebView(
 
 /** 将字符串转成 JS 安全引号字符串 */
 private fun jsonQuote(s: String): String = JSONObject.quote(s)
+
+/**
+ * 用系统浏览器打开链接。
+ * 只处理 http/https/mailto，其余 scheme（intent:、file:、javascript:…）直接忽略。
+ */
+private fun openExternally(context: Context?, url: String) {
+    if (context == null || url.isBlank()) return
+    val lower = url.lowercase()
+    val allowed = lower.startsWith("http://") || lower.startsWith("https://") ||
+        lower.startsWith("mailto:")
+    if (!allowed) return
+    try {
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        )
+    } catch (e: Exception) {
+        // 没有浏览器可用时静默失败，不影响预览
+    }
+}

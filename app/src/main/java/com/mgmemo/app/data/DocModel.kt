@@ -17,7 +17,9 @@ data class DocRun(
     val strike: Boolean = false,
     val code: Boolean = false,
     /** 该片段之前需要强制换行（对应 <br>） */
-    val lineBreakBefore: Boolean = false
+    val lineBreakBefore: Boolean = false,
+    /** 超链接地址（null = 普通文字）。只允许 http/https/mailto，其它协议在解析阶段就被丢弃 */
+    val href: String? = null
 )
 
 sealed interface DocBlock {
@@ -29,13 +31,26 @@ sealed interface DocBlock {
         val bullet: Boolean = false,
         /** 有序列表序号（从 1 开始），null 表示普通段落 */
         val ordered: Int? = null,
-        /** 列表缩进层级 */
-        val indent: Int = 0
+        /** 列表缩进层级（0 = 顶层） */
+        val indent: Int = 0,
+        /**
+         * 任务列表项：null = 普通段落，true = 已完成，false = 未完成。
+         * 注意：这里**不再**把 ☑/☐ 拼进 runs —— 预览要的是可点复选框，
+         * 导出时才由各 writer 自己补符号。
+         */
+        val task: Boolean? = null
     ) : DocBlock
 
     data class Quote(val runs: List<DocRun>) : DocBlock
 
     data class Code(val lines: List<String>, val lang: String = "") : DocBlock
+
+    /**
+     * 块级数学公式（`$$ ... $$`）。
+     * 预览由 KaTeX 渲染；导出前会被 [DocExportMedia] 换成 PNG 图片块，
+     * 因此这里的 tex 只在「渲染失败回退」时才作为文字出现。
+     */
+    data class Math(val tex: String, val display: Boolean = true) : DocBlock
 
     data class Table(val header: List<String>, val rows: List<List<String>>) : DocBlock
 
@@ -68,8 +83,10 @@ object DocParser {
 
     /** 入口：自动识别 Markdown 或 HTML 文档 */
     fun parse(source: String): List<DocBlock> {
-        val text = source.trim()
-        if (text.isEmpty()) return emptyList()
+        // 注意：只裁尾部空白。用 trim() 会把「首行的列表缩进」一起吃掉，
+        // 导致 "- A\n  - B" 这类文本第一层的层级信息丢失
+        val text = source.trimEnd()
+        if (text.isBlank()) return emptyList()
         return if (looksLikeHtml(text)) parseHtml(text) else parseMarkdown(text)
     }
 
@@ -105,6 +122,41 @@ object DocParser {
         while (i < lines.size) {
             val raw = lines[i]
             val line = raw.trim()
+
+            // ---- 块级公式 $$ ... $$ ----
+            if (line.startsWith("$$")) {
+                flushQuote()
+                val first = line.removePrefix("$$").trim()
+                // 单行形式：$$E=mc^2$$
+                if (first.endsWith("$$")) {
+                    blocks.add(DocBlock.Math(first.removeSuffix("$$").trim()))
+                    i++
+                    continue
+                }
+                val buf = mutableListOf<String>()
+                if (first.isNotEmpty()) buf.add(first)
+                i++
+                var closed = false
+                while (i < lines.size) {
+                    val cur = lines[i].trim()
+                    if (cur == "$$" || cur.endsWith("$$")) {
+                        val head = cur.removeSuffix("$$").trim()
+                        if (head.isNotEmpty()) buf.add(head)
+                        i++
+                        closed = true
+                        break
+                    }
+                    buf.add(lines[i])
+                    i++
+                }
+                if (closed) {
+                    blocks.add(DocBlock.Math(buf.joinToString("\n").trim()))
+                } else {
+                    // 没闭合的 $$ 当普通段落，绝不吞内容
+                    blocks.add(DocBlock.Paragraph(parseInline(buf.joinToString(" "))))
+                }
+                continue
+            }
 
             // ---- 代码块 ----
             if (line.startsWith("```")) {
@@ -190,16 +242,24 @@ object DocParser {
                     flushQuote()
                     val checked = line[line.indexOf('[') + 1].let { it == 'x' || it == 'X' }
                     val text = line.substringAfter(']').trim()
-                    val runs = mutableListOf(
-                        DocRun(if (checked) "☑ " else "☐ ", bold = false)
+                    blocks.add(
+                        DocBlock.Paragraph(
+                            parseInline(text),
+                            indent = indentLevel(raw),
+                            task = checked
+                        )
                     )
-                    runs.addAll(parseInline(text))
-                    blocks.add(DocBlock.Paragraph(runs))
                 }
 
                 line.matches(Regex("""^[-*+]\s+.*""")) -> {
                     flushQuote()
-                    blocks.add(DocBlock.Paragraph(parseInline(line.drop(1).trim()), bullet = true))
+                    blocks.add(
+                        DocBlock.Paragraph(
+                            parseInline(line.drop(1).trim()),
+                            bullet = true,
+                            indent = indentLevel(raw)
+                        )
+                    )
                 }
 
                 line.matches(Regex("""^\d+[.)]\s+.*""")) -> {
@@ -208,7 +268,8 @@ object DocParser {
                     blocks.add(
                         DocBlock.Paragraph(
                             parseInline(line.substringAfter(' ').trim()),
-                            ordered = num
+                            ordered = num,
+                            indent = indentLevel(raw)
                         )
                     )
                 }
@@ -239,6 +300,19 @@ object DocParser {
         if (s.matches(Regex("""^[-*+]\s+.*"""))) return false
         if (s.matches(Regex("""^\d+[.)]\s+.*"""))) return false
         return true
+    }
+
+    /** 行首缩进层级：2 空格 = 1 层，Tab = 2 层，最多 3 层（再深排版也看不清） */
+    private fun indentLevel(raw: String): Int {
+        var spaces = 0
+        for (ch in raw) {
+            when (ch) {
+                ' ' -> spaces += 1
+                '\t' -> spaces += 2
+                else -> break
+            }
+        }
+        return (spaces / 2).coerceIn(0, 3)
     }
 
     private fun isSeparatorRow(s: String): Boolean {
@@ -290,6 +364,53 @@ object DocParser {
             } else {
                 "\n"
             }
+        }
+
+        // 1.5 列表 / 任务段落：class 与 style 会在规范化时丢掉，先整段抽成占位符
+        val paraStore = mutableListOf<DocBlock>()
+        body = Regex("(?is)<p\\b([^>]*)>(.*?)</p>").replace(body) { m ->
+            val attrs = m.groupValues[1]
+            val rawInner = m.groupValues[2]
+            val isTask = Regex("(?i)class=\"[^\"]*\\btask\\b").containsMatchIn(attrs)
+            val isLi = Regex("(?i)class=\"[^\"]*\\bli\\b").containsMatchIn(attrs)
+            val em = Regex("(?i)margin-left:\\s*([0-9.]+)em")
+                .find(attrs)?.groupValues?.get(1)?.toDoubleOrNull()
+            val indent = if (em == null) 0 else (em / 1.5).toInt().coerceIn(0, 3)
+            if (!isTask && !isLi && indent == 0) return@replace m.value
+
+            var inner = rawInner
+            var checked: Boolean? = null
+            if (isTask) {
+                checked = inner.contains("☑")
+                // 去掉可点复选框 span，只留文字
+                inner = Regex("(?is)<span[^>]*task-box[^>]*>.*?</span>").replace(inner, "")
+            }
+            val text = stripTags(inner).trim()
+            val orderedNum = Regex("""^(\d+)[.)]\s+""").find(text)
+                ?.groupValues?.get(1)?.toIntOrNull()
+            val block = when {
+                checked != null -> DocBlock.Paragraph(
+                    parseInline(text.replace(Regex("^[☐☑]\\s*"), "")),
+                    indent = indent,
+                    task = checked
+                )
+
+                orderedNum != null -> DocBlock.Paragraph(
+                    parseInline(text.substringAfter(' ').trim()),
+                    ordered = orderedNum,
+                    indent = indent
+                )
+
+                text.startsWith("•") -> DocBlock.Paragraph(
+                    parseInline(text.removePrefix("•").trim()),
+                    bullet = true,
+                    indent = indent
+                )
+
+                else -> DocBlock.Paragraph(parseInline(text), indent = indent)
+            }
+            paraStore.add(block)
+            "\n@@P${paraStore.size - 1}@@\n"
         }
 
         val codeStore = mutableListOf<DocBlock>()
@@ -363,6 +484,12 @@ object DocParser {
                         }
 
                         kind == "hr" -> blocks.add(DocBlock.Divider)
+
+                        // 列表 / 任务段落（带缩进与勾选状态）
+                        kind.matches(Regex("p\\d+")) -> {
+                            val idx = kind.drop(1).toIntOrNull()
+                            paraStore.getOrNull(idx ?: -1)?.let { blocks.add(it) }
+                        }
 
                         kind.matches(Regex("h[1-6]")) -> {
                             val level = kind[1].digitToIntOrNull() ?: 2
@@ -485,11 +612,13 @@ object DocParser {
         var strike = false
         var code = false
         var pendingBreak = false
+        /** 当前所在的链接地址（HTML <a> 或 Markdown [x](url) 都会设置） */
+        var href: String? = null
         var i = 0
 
         fun flush() {
             if (sb.isNotEmpty()) {
-                runs.add(DocRun(sb.toString(), bold, italic, strike, code, pendingBreak))
+                runs.add(DocRun(sb.toString(), bold, italic, strike, code, pendingBreak, href))
                 sb.clear()
                 pendingBreak = false
             }
@@ -527,6 +656,10 @@ object DocParser {
                             "i", "em" -> { flush(); italic = !closing }
                             "del", "s", "strike" -> { flush(); strike = !closing }
                             "code", "kbd", "tt" -> { flush(); code = !closing }
+                            "a" -> {
+                                flush()
+                                href = if (closing) null else sanitizeHref(extractHref(tag))
+                            }
                             "br" -> { flush(); pendingBreak = true }
                             else -> flush() // 其它标签（p/div/span…）仅忽略
                         }
@@ -534,14 +667,24 @@ object DocParser {
                     }
                 }
 
-                // ---- 链接：保留文字，丢弃地址 ----
+                // ---- 链接：[文字](url) 保留文字与地址 ----
                 c == '[' -> {
                     val close = input.indexOf(']', i)
                     val open = if (close >= 0) input.indexOf('(', close) else -1
                     if (close > i && open == close + 1) {
                         val text = input.substring(i + 1, close)
-                        sb.append(text)
                         val endParen = input.indexOf(')', open)
+                        val url = if (endParen > open) {
+                            input.substring(open + 1, endParen).trim()
+                        } else {
+                            ""
+                        }
+                        flush()
+                        val safe = sanitizeHref(url)
+                        // 链接文字内部允许粗体/斜体，递归解析后统一挂上 href
+                        parseInline(text).forEach { inner ->
+                            runs.add(inner.copy(href = safe))
+                        }
                         i = if (endParen > 0) endParen + 1 else close + 1
                     } else {
                         sb.append(c); i++
@@ -580,6 +723,30 @@ object DocParser {
 
     /** 取纯文本（用于 Word 表格单元格等） */
     fun runsToPlainText(runs: List<DocRun>): String = runs.joinToString("") { it.text }
+
+    /**
+     * 链接白名单：只放行 http / https / mailto。
+     * `javascript:`、`data:`、`intent:` 之类一律丢弃 —— 笔记内容可能来自任意 .md 文件。
+     */
+    fun sanitizeHref(raw: String): String? {
+        val t = raw.trim()
+        if (t.isEmpty()) return null
+        val lower = t.lowercase()
+        return when {
+            lower.startsWith("http://") || lower.startsWith("https://") ||
+                lower.startsWith("mailto:") -> t
+
+            lower.startsWith("www.") -> "https://$t"
+            else -> null
+        }
+    }
+
+    /** 从 `<a href="...">` 标签里取出地址 */
+    private fun extractHref(tag: String): String {
+        val m = Regex("""href\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE)
+            .find(tag) ?: return ""
+        return m.groupValues[1].ifBlank { m.groupValues[2] }
+    }
 }
 
 /** 交互式图片尺寸解析（纯 Kotlin，支持 PNG / JPEG），供 Word 计算显示大小 */

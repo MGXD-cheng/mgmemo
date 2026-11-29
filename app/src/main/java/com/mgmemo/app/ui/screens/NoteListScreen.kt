@@ -1,6 +1,7 @@
 package com.mgmemo.app.ui.screens
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,8 +22,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -31,29 +37,37 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import android.widget.Toast
 import com.mgmemo.app.data.Note
+import com.mgmemo.app.data.ShareUtils
 import com.mgmemo.app.viewmodel.NotesViewModel
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -72,8 +86,38 @@ fun NoteListScreen(
     val classifyResult by viewModel.classifyResult.collectAsState()
     val classifyProposals by viewModel.classifyProposals.collectAsState()
     val toastMessage by viewModel.toastMessage.collectAsState()
+    val starredCount by viewModel.starredCount.collectAsState()
+    val onlyStarred by viewModel.onlyStarred.collectAsState()
     var deleteTarget by remember { mutableStateOf<Note?>(null) }
+    // 长按弹出的操作菜单（置顶 / 星标 / 分享 / 删除）
+    var sheetNote by remember { mutableStateOf<Note?>(null) }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
     val context = LocalContext.current
+
+    /** 分享笔记正文（Markdown 原文，微信 / QQ 都能直接收） */
+    fun shareNoteAsText(note: Note) {
+        scope.launch {
+            val payload = viewModel.noteShareText(note.id)
+            if (payload == null) {
+                Toast.makeText(context, "分享失败：笔记不存在", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            ShareUtils.shareText(context, payload.first, payload.second)
+        }
+    }
+
+    /** 分享为 .md 文件（导出到下载目录后分享，适合发邮件 / 存网盘） */
+    fun shareNoteAsFile(note: Note) {
+        scope.launch {
+            val outcome = viewModel.exportMarkdown(note.id)
+            if (outcome == null) {
+                Toast.makeText(context, "导出失败", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            ShareUtils.shareFile(context, outcome.uri, "text/markdown", outcome.fileName)
+        }
+    }
 
     // 分类提案：默认全选，用户可逐条取消
     var selectedProposalIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
@@ -157,6 +201,27 @@ fun NoteListScreen(
             ) {
                 item {
                     FilterChip(
+                        selected = onlyStarred,
+                        onClick = {
+                            val next = !onlyStarred
+                            viewModel.onlyStarred.value = next
+                        },
+                        label = {
+                            Text(if (starredCount > 0) "星标 $starredCount" else "星标")
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Star,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = if (onlyStarred) Color(0xFFFFB300)
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    )
+                }
+                item {
+                    FilterChip(
                         selected = selectedTag == null,
                         onClick = { viewModel.setSelectedTag(null) },
                         label = { Text("全部") }
@@ -203,7 +268,8 @@ fun NoteListScreen(
                         NoteCard(
                             note = note,
                             onClick = { onOpenNote(note.id) },
-                            onLongClick = { deleteTarget = note }
+                            // 长按 → 操作菜单（置顶 / 星标 / 分享 / 删除）
+                            onLongClick = { sheetNote = note }
                         )
                     }
                 }
@@ -231,6 +297,74 @@ fun NoteListScreen(
                 TextButton(onClick = { deleteTarget = null }) { Text("取消") }
             }
         )
+    }
+
+    // ---------- 长按操作菜单 ----------
+    sheetNote?.let { note ->
+        ModalBottomSheet(
+            onDismissRequest = { sheetNote = null },
+            sheetState = sheetState
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = note.title.ifBlank { "无标题" },
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
+                )
+                HorizontalDivider()
+
+                SheetAction(
+                    icon = if (note.pinned) Icons.Default.KeyboardArrowDown
+                    else Icons.Default.KeyboardArrowUp,
+                    label = if (note.pinned) "取消置顶" else "置顶笔记",
+                    tint = MaterialTheme.colorScheme.primary
+                ) {
+                    sheetNote = null
+                    viewModel.togglePinned(note.id)
+                }
+
+                SheetAction(
+                    icon = Icons.Default.Star,
+                    label = if (note.starred) "取消星标" else "加星标",
+                    tint = if (note.starred) Color(0xFFFFB300)
+                    else MaterialTheme.colorScheme.onSurface
+                ) {
+                    sheetNote = null
+                    viewModel.toggleStarred(note.id)
+                }
+
+                SheetAction(
+                    icon = Icons.Default.Share,
+                    label = "分享笔记正文",
+                    tint = MaterialTheme.colorScheme.onSurface
+                ) {
+                    sheetNote = null
+                    shareNoteAsText(note)
+                }
+
+                SheetAction(
+                    icon = Icons.Default.Share,
+                    label = "分享为 Markdown 文件",
+                    tint = MaterialTheme.colorScheme.onSurface
+                ) {
+                    sheetNote = null
+                    shareNoteAsFile(note)
+                }
+
+                SheetAction(
+                    icon = Icons.Default.Delete,
+                    label = "删除笔记",
+                    tint = MaterialTheme.colorScheme.error
+                ) {
+                    sheetNote = null
+                    deleteTarget = note
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
     }
 
     // AI 分类提案确认（只追加标签，不删除原有标签）
@@ -324,12 +458,32 @@ private fun NoteCard(
         elevation = CardDefaults.elevatedCardElevation(defaultElevation = 1.dp)
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
-            Text(
-                text = note.title,
-                style = MaterialTheme.typography.titleMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (note.starred) {
+                    Icon(
+                        imageVector = Icons.Default.Star,
+                        contentDescription = "已加星标",
+                        modifier = Modifier.size(16.dp),
+                        tint = Color(0xFFFFB300)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
+                Text(
+                    text = note.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (note.pinned) {
+                    Icon(
+                        imageVector = Icons.Default.KeyboardArrowUp,
+                        contentDescription = "已置顶",
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = note.content.trim().ifBlank { "（空白笔记）" },
@@ -361,4 +515,19 @@ private fun NoteCard(
             }
         }
     }
+}
+
+/** 底部菜单里的一行操作 */
+@Composable
+private fun SheetAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit
+) {
+    ListItem(
+        headlineContent = { Text(label, color = tint) },
+        leadingContent = { Icon(imageVector = icon, contentDescription = null, tint = tint) },
+        modifier = Modifier.clickable(onClick = onClick)
+    )
 }
